@@ -1195,6 +1195,39 @@ pre {
   grid-template-columns: minmax(0, 1fr);
   gap: 0.55rem;
   align-items: center;
+  scroll-margin-top: 56px;
+}
+
+.endpoint-config-panel {
+  scroll-margin-top: 56px;
+}
+
+.endpoint-list-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  justify-self: start;
+}
+
+.favorites-list-toggle,
+.favorites-list-toggle:hover:enabled,
+.favorites-list-toggle:disabled {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  padding: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  opacity: 1;
+  transform: none;
+}
+
+.favorites-list-toggle:disabled {
+  cursor: default;
 }
 
 .get-tuple-actions {
@@ -2493,6 +2526,53 @@ pre {
 .result-collapse-actions {
   display: flex;
   justify-content: flex-end;
+}
+
+.scroll-jump-button {
+  position: fixed;
+  right: 3px;
+  z-index: 20;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 28px;
+  min-width: 0;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-strong);
+  box-shadow: none;
+  color: var(--muted);
+  opacity: 0.65;
+  -webkit-app-region: no-drag;
+}
+
+.scroll-jump-button:hover:enabled,
+.scroll-jump-button:focus-visible {
+  background: var(--panel-strong);
+  color: var(--text);
+  opacity: 1;
+  transform: none;
+  filter: none;
+}
+
+.scroll-jump-button svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* clears the 38px Electron title bar overlay */
+.scroll-jump-top {
+  top: 44px;
+}
+
+.scroll-jump-bottom {
+  bottom: 8px;
 }
 
 .result-context-menu-backdrop {

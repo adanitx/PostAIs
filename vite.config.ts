@@ -8,7 +8,7 @@ export default defineConfig({
     port: 5173,
     strictPort: true,
     watch: {
-      ignored: ['**/release/**', '**/.packtmp/**'],
+      ignored: ['**/release/**', '**/.packtmp/**', '**/*.tmp'],
     },
   },
 });

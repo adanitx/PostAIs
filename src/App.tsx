@@ -1,5 +1,5 @@
 type AuthSelectionSource = 'auto' | 'manual' | null;
-import { ChangeEvent, useEffect, useMemo, useRef, useState } from 'react';
+import { ChangeEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import Papa from 'papaparse';
 import type {
   AuthorizationScheme,
@@ -67,6 +67,8 @@ const FAVORITE_COMMANDS_STORAGE_KEY = 'postais.favoriteCommands.v1';
 const FAVORITE_ENDPOINT_ENV_MIGRATION_KEY = 'postais.favoriteEndpointEnvironmentMigration.v1';
 const FAVORITE_REQUESTS_STORAGE_KEY = 'postais.favoriteRequests.v1';
 const SHOW_COMPOSER_FAVORITES_LIST_PREF_STORAGE_KEY = 'postais.showComposerFavoritesList';
+const AUTO_COLLAPSE_ENDPOINTS_PREF_STORAGE_KEY = 'postais.autoCollapseEndpoints';
+const AUTO_COLLAPSE_ENDPOINTS_LIMIT_PREF_STORAGE_KEY = 'postais.autoCollapseEndpointsLimit';
 const BASIC_METHOD_FILTER_PREF_STORAGE_KEY = 'postais.basicMethodFilter';
 const DEFAULT_SAFETY_CHECKS_ENABLED_PREF_KEY = 'postais.defaultSafetyChecksEnabled';
 const DEFAULT_SAFETY_CHECK_METHODS_PREF_KEY = 'postais.defaultSafetyCheckMethods';
@@ -90,6 +92,10 @@ const POST_RESPONSE_BLOCKED_PATTERNS: ReadonlyArray<{ pattern: RegExp; reason: s
 
 type TemplateMode = 'keep-secret-placeholders' | 'mask-secrets';
 type AppSection = 'composer' | 'history' | 'favorites';
+type ScrollRequest =
+  | { kind: 'top' | 'list' | 'replaced' | 'grouped' }
+  | { kind: 'restore' | 'anchor'; top: number }
+  | { kind: 'tuple'; index: number };
 type InterfaceMode = 'basic' | 'advanced';
 const HTTP_METHOD_ORDER: HttpMethod[] = ['GET', 'POST', 'PATCH', 'PUT', 'DELETE'];
 type ThemePaletteId = 'default' | 'slate-mint' | 'sand-teal' | 'mono-blue' | 'nocturno';
@@ -155,10 +161,11 @@ interface FavoriteRequestsExportFile {
   items: FavoriteRequestEntry[];
 }
 
-interface FavoriteBaseEndpointsExportFile {
-  schema: 'postais.favoriteBaseEndpoints.v1';
+interface FavoriteEndpointsExportFile {
+  schema: 'postais.favoriteBaseEndpoints.v1' | 'postais.favoriteEndpoints.v2';
   exportedAt: string;
-  items: FavoriteBaseEndpointEntry[];
+  items?: FavoriteBaseEndpointEntry[];
+  favoriteEndpoints?: FavoriteEndpointEntry[];
 }
 
 interface FavoriteCommandsExportFile {
@@ -2574,6 +2581,61 @@ function sortHistoryEntries(entries: RequestHistoryEntry[]): RequestHistoryEntry
   });
 }
 
+function ScrollJumpButtons() {
+  const [canScrollUp, setCanScrollUp] = useState(false);
+  const [canScrollDown, setCanScrollDown] = useState(false);
+
+  useEffect(() => {
+    const update = () => {
+      const { scrollHeight, clientHeight } = document.documentElement;
+      setCanScrollUp(window.scrollY > 40);
+      setCanScrollDown(scrollHeight - clientHeight - window.scrollY > 40);
+    };
+    const observer = new ResizeObserver(update);
+    observer.observe(document.body);
+    window.addEventListener('scroll', update, { passive: true });
+    window.addEventListener('resize', update);
+    update();
+
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('scroll', update);
+      window.removeEventListener('resize', update);
+    };
+  }, []);
+
+  return (
+    <>
+      {canScrollUp ? (
+        <button
+          type="button"
+          className="scroll-jump-button scroll-jump-top"
+          onClick={() => window.scrollTo(window.scrollX, 0)}
+          title="Ir arriba del todo"
+          aria-label="Ir arriba del todo"
+        >
+          <svg aria-hidden="true" viewBox="0 0 24 24">
+            <path d="M6 11l6-6 6 6M6 18l6-6 6 6" />
+          </svg>
+        </button>
+      ) : null}
+      {canScrollDown ? (
+        <button
+          type="button"
+          className="scroll-jump-button scroll-jump-bottom"
+          onClick={() => window.scrollTo(window.scrollX, document.documentElement.scrollHeight)}
+          title="Ir abajo del todo"
+          aria-label="Ir abajo del todo"
+        >
+          <svg aria-hidden="true" viewBox="0 0 24 24">
+            <path d="M6 6l6 6 6-6M6 13l6 6 6-6" />
+          </svg>
+        </button>
+      ) : null}
+    </>
+  );
+}
+
 function App() {
   const showFavoriteRequestsSection = false;
   const [activeSection, setActiveSection] = useState<AppSection>('composer');
@@ -2752,6 +2814,24 @@ function App() {
       return false;
     }
   });
+  const [autoCollapseEndpoints, setAutoCollapseEndpoints] = useState(() => {
+    try {
+      return window.localStorage.getItem(AUTO_COLLAPSE_ENDPOINTS_PREF_STORAGE_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [autoCollapseEndpointsLimit, setAutoCollapseEndpointsLimit] = useState(() => {
+    try {
+      const stored = Number(window.localStorage.getItem(AUTO_COLLAPSE_ENDPOINTS_LIMIT_PREF_STORAGE_KEY));
+      return Number.isInteger(stored) && stored >= 1 && stored <= 100 ? stored : 5;
+    } catch {
+      return 5;
+    }
+  });
+  // null = the user has not chosen, so the automatic rule applies
+  const [endpointListCollapsedByUser, setEndpointListCollapsedByUser] = useState<Record<'GET' | 'POST', boolean | null>>({ GET: null, POST: null });
+  const [openFavoriteLists, setOpenFavoriteLists] = useState({ base: false, commands: false, endpoints: false });
   const [selectedFavoriteCommandIdsOrdered, setSelectedFavoriteCommandIdsOrdered] = useState<string[]>([]);
   const [showFavoriteCommandsSelector, setShowFavoriteCommandsSelector] = useState(false);
   const [expandedGetResponsesByKey, setExpandedGetResponsesByKey] = useState<Record<string, boolean>>({});
@@ -2824,6 +2904,12 @@ function App() {
   const fileImportInputRef = useRef<HTMLInputElement | null>(null);
   const sliderRef = useRef<HTMLDivElement | null>(null);
   const resultsPanelRef = useRef<HTMLElement | null>(null);
+  const workspacePanelRef = useRef<HTMLElement | null>(null);
+  const endpointListRef = useRef<HTMLDivElement | null>(null);
+  const composerPanelRef = useRef<HTMLDivElement | null>(null);
+  const composerScrollTopRef = useRef(0);
+  const pendingScrollRef = useRef<ScrollRequest | null>(null);
+  const previousSectionRef = useRef<AppSection>('composer');
   const endpointTupleEditSnapshotRef = useRef<Record<string, string>>({});
   const historyImportInputRef = useRef<HTMLInputElement | null>(null);
   const favoriteRequestsImportInputRef = useRef<HTMLInputElement | null>(null);
@@ -2907,6 +2993,115 @@ function App() {
   );
   const appLanguageOptions = useMemo(() => listSupportedLanguages(), []);
   const t = (text: string) => translateUiText(appLanguage, text);
+
+  const endpointListKey = method === 'GET' ? 'GET' : 'POST';
+  const endpointTupleCount = method === 'GET' ? getEndpointTuples.length : postEndpointTuples.length;
+  const isEndpointListCollapsed = endpointTupleCount > 1
+    && (endpointListCollapsedByUser[endpointListKey] ?? (autoCollapseEndpoints && endpointTupleCount > autoCollapseEndpointsLimit));
+  const isFilteringFavorites = favoritesManagementSearch.trim() !== '';
+
+  useEffect(() => {
+    setEndpointListCollapsedByUser((current) => ({
+      GET: getEndpointTuples.length > 1 ? current.GET : null,
+      POST: postEndpointTuples.length > 1 ? current.POST : null,
+    }));
+  }, [getEndpointTuples.length, postEndpointTuples.length]);
+
+  useLayoutEffect(() => {
+    const enteredSection = previousSectionRef.current !== activeSection;
+    previousSectionRef.current = activeSection;
+    const request: ScrollRequest | null = pendingScrollRef.current
+      ?? (enteredSection ? { kind: activeSection === 'composer' ? 'list' : 'top' } : null);
+    if (!request) {
+      return;
+    }
+    pendingScrollRef.current = null;
+
+    if (request.kind === 'top') {
+      workspacePanelRef.current?.scrollIntoView({ block: 'start' });
+    } else if (request.kind === 'restore') {
+      window.scrollTo(window.scrollX, request.top);
+    } else if (request.kind === 'anchor') {
+      const composerTop = composerPanelRef.current?.getBoundingClientRect().top;
+      if (composerTop !== undefined) {
+        window.scrollBy(0, composerTop - request.top);
+      }
+    } else if (request.kind === 'list') {
+      endpointListRef.current?.closest('.endpoint-config-panel')?.scrollIntoView({ block: 'start' });
+    } else if (request.kind === 'tuple') {
+      const row = endpointListRef.current?.querySelector(`[data-tuple-index="${request.index}"]`);
+      if (!row && isEndpointListCollapsed) {
+        pendingScrollRef.current = request;
+        setEndpointListCollapsedByUser((current) => ({ ...current, [endpointListKey]: false }));
+        return;
+      }
+      row?.scrollIntoView({ block: 'center' });
+    } else if (request.kind === 'replaced' || isEndpointListCollapsed) {
+      const row = endpointListRef.current?.lastElementChild;
+      const rect = row?.getBoundingClientRect();
+      if (rect && (rect.top < 0 || rect.bottom > window.innerHeight / 2)) {
+        row?.scrollIntoView({ block: 'start' });
+      }
+    }
+  });
+
+  function keepComposerInPlace() {
+    const top = composerPanelRef.current?.getBoundingClientRect().top;
+    pendingScrollRef.current = top === undefined ? null : { kind: 'anchor', top };
+  }
+
+  function openSection(section: AppSection) {
+    if (activeSection === 'composer' && section !== 'composer') {
+      composerScrollTopRef.current = window.scrollY;
+    }
+
+    if (section === activeSection) {
+      if (section !== 'composer') {
+        workspacePanelRef.current?.scrollIntoView({ block: 'start' });
+      }
+      return;
+    }
+
+    if (section === 'composer') {
+      pendingScrollRef.current = { kind: 'restore', top: composerScrollTopRef.current };
+    }
+    setActiveSection(section);
+  }
+
+  function renderFavoriteListTitle(list: keyof typeof openFavoriteLists, title: string, isOpen: boolean, isForcedOpen = false) {
+    return (
+      <h2>
+        <button
+          type="button"
+          className="favorites-list-toggle"
+          onClick={() => setOpenFavoriteLists((current) => ({ ...current, [list]: !current[list] }))}
+          aria-expanded={isOpen}
+          disabled={isForcedOpen}
+        >
+          <span className={`menu-arrow ${isOpen ? 'open' : ''}`} aria-hidden="true">▶</span>
+          {title}
+        </button>
+      </h2>
+    );
+  }
+
+  function renderEndpointListToggle() {
+    if (endpointTupleCount < 2) {
+      return null;
+    }
+
+    return (
+      <button
+        type="button"
+        className="ghost-button endpoint-list-toggle"
+        onClick={() => setEndpointListCollapsedByUser((current) => ({ ...current, [endpointListKey]: !isEndpointListCollapsed }))}
+        aria-expanded={!isEndpointListCollapsed}
+      >
+        <span className={`menu-arrow ${isEndpointListCollapsed ? '' : 'open'}`} aria-hidden="true">▶</span>
+        {isEndpointListCollapsed ? t('Mostrar endpoints anteriores') : t('Plegar endpoints anteriores')} ({endpointTupleCount - 1})
+      </button>
+    );
+  }
   const visibleMethodOptions = interfaceMode === 'basic' && basicMethodFilterEnabled
     ? HTTP_METHOD_ORDER.filter((candidateMethod) => !disabledBasicMethods[candidateMethod])
     : HTTP_METHOD_ORDER;
@@ -2982,6 +3177,10 @@ function App() {
   const filteredFavoriteEndpoints = useMemo(
     () => favoriteEndpoints
       .filter((entry) => favoritesManagementEnvironmentFilter === 'ALL' || entry.environment === favoritesManagementEnvironmentFilter)
+      .filter((entry) => {
+        const searchable = [entry.name, entry.url, entry.description, entry.environment, entry.method].join(' ').toLowerCase();
+        return favoritesManagementSearch.toLowerCase().split(/\s+/).every((token) => searchable.includes(token));
+      })
       .sort((left, right) => {
         const byEnvironment = compareFavoriteEnvironment(left.environment, right.environment);
         if (byEnvironment !== 0) {
@@ -2995,7 +3194,7 @@ function App() {
 
         return left.name.localeCompare(right.name);
       }),
-    [favoriteEndpoints, favoritesManagementEnvironmentFilter],
+    [favoriteEndpoints, favoritesManagementEnvironmentFilter, favoritesManagementSearch],
   );
   const filteredFavoriteBaseEndpointsForManagement = useMemo(() => {
     const normalizedQuery = favoritesManagementSearch.trim().toLowerCase();
@@ -3556,6 +3755,15 @@ function App() {
   }, [showFavoriteCommandsListInComposer]);
 
   useEffect(() => {
+    try {
+      window.localStorage.setItem(AUTO_COLLAPSE_ENDPOINTS_PREF_STORAGE_KEY, autoCollapseEndpoints ? 'true' : 'false');
+      window.localStorage.setItem(AUTO_COLLAPSE_ENDPOINTS_LIMIT_PREF_STORAGE_KEY, String(autoCollapseEndpointsLimit));
+    } catch {
+      // Ignore persistence failures (private mode / restricted storage).
+    }
+  }, [autoCollapseEndpoints, autoCollapseEndpointsLimit]);
+
+  useEffect(() => {
     if (showFavoriteCommandsListInComposer) {
       return;
     }
@@ -3973,6 +4181,12 @@ function App() {
     if (!canApplyComposedEndpoints) {
       setStatusMessage('Completa endpoint base y comando para construir la URL.');
       return;
+    }
+
+    if (mode === 'replace') {
+      pendingScrollRef.current = { kind: 'replaced' };
+    } else {
+      keepComposerInPlace();
     }
 
     const existingEndpointsForMode = method === 'GET' ? getEndpointTuples : postEndpointTuples;
@@ -5095,6 +5309,9 @@ function App() {
           setEndpointRawBodiesByTupleId((current) => ({ ...current, [tupleId]: defaultRawBody ?? '' }));
         }
         setHidePostEndpointMatchesByIndex((current) => ({ ...current, [targetIndex]: true }));
+        if (activeSection !== 'composer') {
+          pendingScrollRef.current = { kind: 'tuple', index: targetIndex };
+        }
         setActiveSection('composer');
         setStatusMessage('Endpoint favorito cargado en Inicio (POST).');
         return;
@@ -5104,6 +5321,9 @@ function App() {
       setMethod('GET');
       setGetEndpointTuples((current) => current.map((entry, entryIndex) => (entryIndex === targetIndex ? value : entry)));
       setHideGetEndpointMatchesByIndex((current) => ({ ...current, [targetIndex]: true }));
+      if (activeSection !== 'composer') {
+        pendingScrollRef.current = { kind: 'tuple', index: targetIndex };
+      }
       setActiveSection('composer');
       setStatusMessage('Endpoint favorito cargado en Inicio (GET).');
     });
@@ -5140,6 +5360,7 @@ function App() {
   }
 
   function addPostEndpointTuple() {
+    keepComposerInPlace();
     const newTupleId = createHistoryId();
     setPostEndpointTuples((current) => [...current, '']);
     setPostEndpointTupleIds((current) => [...current, newTupleId]);
@@ -5365,6 +5586,7 @@ function App() {
     }
 
     const newTupleIds = Array.from({ length: generationCount }, () => createHistoryId());
+    pendingScrollRef.current = { kind: 'grouped' };
 
     const currentEndpointsForMethod = endpointParamGroupDialog.targetMethod === 'GET' ? getEndpointTuples : postEndpointTuples;
     const contextEndpoints = shouldDropSourceTuple
@@ -5991,31 +6213,32 @@ function App() {
   }
 
   async function exportFavoriteBaseEndpoints() {
-    if (favoriteBaseEndpoints.length === 0) {
-      setStatusMessage('No hay endpoints base favoritos para exportar.');
+    if (favoriteBaseEndpoints.length === 0 && favoriteEndpoints.length === 0) {
+      setStatusMessage('No hay endpoints favoritos para exportar.');
       return;
     }
 
-    const payload: FavoriteBaseEndpointsExportFile = {
-      schema: 'postais.favoriteBaseEndpoints.v1',
+    const payload: FavoriteEndpointsExportFile = {
+      schema: 'postais.favoriteEndpoints.v2',
       exportedAt: new Date().toISOString(),
       items: favoriteBaseEndpoints,
+      favoriteEndpoints,
     };
 
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const filename = `postais-favorite-base-endpoints-${stamp}.json`;
+    const filename = `postais-favorite-endpoints-${stamp}.json`;
     const serialized = JSON.stringify(payload, null, 2);
 
     try {
       if (window.postais?.saveTextFile) {
         const saved = await window.postais.saveTextFile({
           suggestedName: filename,
-          title: 'Exportar endpoints base favoritos JSON',
+          title: 'Exportar endpoints favoritos JSON',
           content: serialized,
         });
 
         if (saved.ok) {
-          setStatusMessage(`${favoriteBaseEndpoints.length} endpoint(s) base favorito(s) exportados.`);
+          setStatusMessage(`${favoriteBaseEndpoints.length} endpoint(s) base y ${favoriteEndpoints.length} endpoint(s) completo(s) exportados.`);
           return;
         }
 
@@ -6028,9 +6251,9 @@ function App() {
       }
 
       triggerJsonDownload(serialized, filename);
-      setStatusMessage(`${favoriteBaseEndpoints.length} endpoint(s) base favorito(s) exportados.`);
+      setStatusMessage(`${favoriteBaseEndpoints.length} endpoint(s) base y ${favoriteEndpoints.length} endpoint(s) completo(s) exportados.`);
     } catch (error) {
-      setStatusMessage(error instanceof Error ? error.message : 'No se pudieron exportar los endpoints base favoritos.');
+      setStatusMessage(error instanceof Error ? error.message : 'No se pudieron exportar los endpoints favoritos.');
     }
   }
 
@@ -6042,12 +6265,16 @@ function App() {
 
     try {
       const content = await file.text();
-      const parsed = JSON.parse(content) as FavoriteBaseEndpointsExportFile;
-      if (parsed.schema !== 'postais.favoriteBaseEndpoints.v1' || !Array.isArray(parsed.items)) {
-        throw new Error('El archivo no corresponde al formato de endpoints base favoritos de PostAIS.');
+      const parsed = JSON.parse(content) as FavoriteEndpointsExportFile;
+      const isLegacyFormat = parsed.schema === 'postais.favoriteBaseEndpoints.v1' && Array.isArray(parsed.items);
+      const isCombinedFormat = parsed.schema === 'postais.favoriteEndpoints.v2'
+        && Array.isArray(parsed.items)
+        && Array.isArray(parsed.favoriteEndpoints);
+      if (!isLegacyFormat && !isCombinedFormat) {
+        throw new Error('El archivo no corresponde al formato de endpoints favoritos de PostAIS.');
       }
 
-      const imported = parsed.items
+      const importedBaseEndpoints = (parsed.items ?? [])
         .filter((item): item is FavoriteBaseEndpointEntry => !!item && typeof item === 'object' && typeof item.baseUrl === 'string')
         .map((item) => ({
           ...item,
@@ -6060,39 +6287,79 @@ function App() {
         }))
         .filter((item) => item.baseUrl !== '');
 
-      if (imported.length === 0) {
-        throw new Error('No se detectaron endpoints base favoritos validos en el archivo.');
+      const importedFavoriteEndpoints = (parsed.favoriteEndpoints ?? [])
+        .filter((item): item is FavoriteEndpointEntry => !!item && typeof item === 'object' && typeof item.url === 'string')
+        .map((item) => toFavoriteEndpointEntry(item))
+        .filter((item): item is FavoriteEndpointEntry => item !== null)
+        .map((item) => ({ ...item, id: createHistoryId(), createdAt: new Date().toISOString() }));
+
+      if (importedBaseEndpoints.length === 0 && importedFavoriteEndpoints.length === 0) {
+        throw new Error('No se detectaron endpoints base ni endpoints completos validos en el archivo.');
       }
 
-      const buildKey = (entry: FavoriteBaseEndpointEntry) => [
+      const buildBaseKey = (entry: FavoriteBaseEndpointEntry) => [
         entry.environment,
         normalizeFavoriteBaseEndpoint(entry.baseUrl),
         normalizeRestDescription(entry.description ?? ''),
       ].join('|');
 
-      const existingKeys = new Set(favoriteBaseEndpoints.map(buildKey));
-      const uniqueImported: FavoriteBaseEndpointEntry[] = [];
-      let skippedDuplicates = 0;
+      const existingBaseKeys = new Set(favoriteBaseEndpoints.map(buildBaseKey));
+      const uniqueImportedBaseEndpoints: FavoriteBaseEndpointEntry[] = [];
+      let skippedBaseDuplicates = 0;
 
-      imported.forEach((entry) => {
-        const key = buildKey(entry);
-        if (existingKeys.has(key)) {
-          skippedDuplicates += 1;
+      importedBaseEndpoints.forEach((entry) => {
+        const key = buildBaseKey(entry);
+        if (existingBaseKeys.has(key)) {
+          skippedBaseDuplicates += 1;
           return;
         }
 
-        existingKeys.add(key);
-        uniqueImported.push(entry);
+        existingBaseKeys.add(key);
+        uniqueImportedBaseEndpoints.push(entry);
       });
 
-      if (uniqueImported.length === 0) {
-        throw new Error('No se importaron endpoints base: todos ya existian como favoritos duplicados.');
+      const buildFavoriteEndpointKey = (entry: FavoriteEndpointEntry) => [
+        entry.url,
+        entry.method,
+        entry.environment,
+      ].join('|');
+      const uniqueImportedFavoriteEndpoints = importedFavoriteEndpoints.filter((entry, index, entries) => (
+        entries.findIndex((candidate) => buildFavoriteEndpointKey(candidate) === buildFavoriteEndpointKey(entry)) === index
+      ));
+      const skippedFavoriteDuplicates = importedFavoriteEndpoints.length - uniqueImportedFavoriteEndpoints.length;
+      const updatedFavoriteCount = uniqueImportedFavoriteEndpoints.filter((entry) => (
+        favoriteEndpoints.some((candidate) => buildFavoriteEndpointKey(candidate) === buildFavoriteEndpointKey(entry))
+      )).length;
+
+      if (uniqueImportedBaseEndpoints.length > 0) {
+        setFavoriteBaseEndpoints((current) => [...uniqueImportedBaseEndpoints, ...current]);
       }
 
-      setFavoriteBaseEndpoints((current) => [...uniqueImported, ...current]);
-      setStatusMessage(`${uniqueImported.length} endpoint(s) base favorito(s) importados. ${skippedDuplicates} duplicado(s) omitido(s).`);
+      if (uniqueImportedFavoriteEndpoints.length > 0) {
+        setFavoriteEndpoints((current) => {
+          const next = [...current];
+          uniqueImportedFavoriteEndpoints.forEach((entry) => {
+            const existingIndex = next.findIndex((candidate) => (
+              buildFavoriteEndpointKey(candidate) === buildFavoriteEndpointKey(entry)
+            ));
+            if (existingIndex < 0) {
+              next.unshift(entry);
+            } else {
+              next[existingIndex] = { ...next[existingIndex], ...entry, id: next[existingIndex].id };
+            }
+          });
+          return next;
+        });
+      }
+
+      const importedCount = uniqueImportedBaseEndpoints.length + uniqueImportedFavoriteEndpoints.length;
+      const skippedDuplicates = skippedBaseDuplicates + skippedFavoriteDuplicates;
+      setStatusMessage(`${uniqueImportedBaseEndpoints.length} endpoint(s) base y ${uniqueImportedFavoriteEndpoints.length - updatedFavoriteCount} endpoint(s) completo(s) importados; ${updatedFavoriteCount} favorito(s) completo(s) actualizados. ${skippedDuplicates} duplicado(s) omitido(s).`);
+      if (importedCount === 0 && updatedFavoriteCount === 0) {
+        setStatusMessage(`No se añadieron endpoints; ${skippedDuplicates} duplicado(s) omitido(s).`);
+      }
     } catch (error) {
-      setStatusMessage(error instanceof Error ? error.message : 'No se pudieron importar los endpoints base favoritos.');
+      setStatusMessage(error instanceof Error ? error.message : 'No se pudieron importar los endpoints favoritos.');
     } finally {
       event.target.value = '';
     }
@@ -8419,6 +8686,7 @@ function App() {
   }
 
   function addGetEndpointTuple() {
+    keepComposerInPlace();
     const newTupleId = createHistoryId();
     setGetEndpointTuples((current) => [...current, '']);
     setGetEndpointTupleIds((current) => [...current, newTupleId]);
@@ -8650,6 +8918,7 @@ function App() {
 
   return (
     <div className="app-shell">
+      <ScrollJumpButtons />
       <div className="visually-hidden" aria-live="polite" aria-atomic="true">
         {statusMessage}
       </div>
@@ -8677,7 +8946,7 @@ function App() {
           <button
             type="button"
             className={`section-nav-button ${activeSection === 'composer' ? 'section-nav-button-active' : ''}`}
-            onClick={() => setActiveSection('composer')}
+            onClick={() => openSection('composer')}
             aria-pressed={activeSection === 'composer'}
           >
             Inicio
@@ -8685,7 +8954,7 @@ function App() {
           <button
             type="button"
             className={`section-nav-button ${activeSection === 'history' ? 'section-nav-button-active' : ''}`}
-            onClick={() => setActiveSection('history')}
+            onClick={() => openSection('history')}
             aria-pressed={activeSection === 'history'}
           >
             Historial ({requestHistory.length})
@@ -8693,7 +8962,7 @@ function App() {
           <button
             type="button"
             className={`section-nav-button ${activeSection === 'favorites' ? 'section-nav-button-active' : ''}`}
-            onClick={() => setActiveSection('favorites')}
+            onClick={() => openSection('favorites')}
             aria-pressed={activeSection === 'favorites'}
           >
             Favoritos (E:{favoriteBaseEndpoints.length} y C:{favoriteCommands.length})
@@ -8786,7 +9055,7 @@ function App() {
         </div>
       </aside>
 
-      <main className="workspace-panel">
+      <main className="workspace-panel" ref={workspacePanelRef}>
         <input
           ref={historyImportInputRef}
           type="file"
@@ -8930,8 +9199,13 @@ function App() {
           {method === 'GET' ? (
             <div className="field stretch-full endpoint-config-panel">
               <span>Endpoints</span>
-              <div className="get-tuples-list">
+              {renderEndpointListToggle()}
+              <div className="get-tuples-list" ref={endpointListRef}>
                 {getEndpointTuples.map((endpointTuple, index) => {
+                  if (isEndpointListCollapsed && index < getEndpointTuples.length - 1) {
+                    return null;
+                  }
+
                   const tupleId = getEndpointTupleIds[index] ?? '';
                   const tupleRuntimeParams = tupleId
                     ? (endpointRuntimeParamsByTupleId[tupleId] ?? pathParamValues[endpointTuple] ?? {})
@@ -8939,7 +9213,7 @@ function App() {
                   const tupleTemplateParams = extractEndpointRuntimeParams(endpointTuple).filter((param) => param.kind === 'template');
 
                   return (
-                  <div key={`get-tuple-${index}`} className="get-tuple-row">
+                  <div key={`get-tuple-${index}`} className="get-tuple-row" data-tuple-index={index}>
                     <div className="endpoint-input-row">
                       <input
                         type="url"
@@ -9019,8 +9293,13 @@ function App() {
           ) : (
             <div className="field stretch-full endpoint-config-panel">
               <span>Endpoints</span>
-              <div className="get-tuples-list">
+              {renderEndpointListToggle()}
+              <div className="get-tuples-list" ref={endpointListRef}>
                 {postEndpointTuples.map((endpointTuple, index) => {
+                  if (isEndpointListCollapsed && index < postEndpointTuples.length - 1) {
+                    return null;
+                  }
+
                   const tupleId = postEndpointTupleIds[index] ?? '';
                   const tupleRuntimeParams = tupleId
                     ? (endpointRuntimeParamsByTupleId[tupleId] ?? pathParamValues[endpointTuple] ?? {})
@@ -9028,7 +9307,7 @@ function App() {
                   const tupleTemplateParams = extractEndpointRuntimeParams(endpointTuple).filter((param) => param.kind === 'template');
 
                   return (
-                  <div key={`post-tuple-${index}`} className="get-tuple-row">
+                  <div key={`post-tuple-${index}`} className="get-tuple-row" data-tuple-index={index}>
                     <div className="endpoint-input-row">
                       <input
                         type="url"
@@ -9110,7 +9389,7 @@ function App() {
             </div>
           )}
 
-          <div className="field stretch-full endpoint-composer-panel endpoint-composer-panel-compact">
+          <div className="field stretch-full endpoint-composer-panel endpoint-composer-panel-compact" ref={composerPanelRef}>
             <span>Constructor de Endpoint</span>
             <div className="endpoint-composer-inputs">
               <div className="endpoint-composer-grid">
@@ -10124,10 +10403,10 @@ function App() {
               </div>
               <div className="favorites-actions-grid">
                 <button type="button" className="secondary-button" onClick={() => favoriteBaseEndpointsImportInputRef.current?.click()}>
-                  Importar endpoints base favoritos JSON
+                  Importar endpoints favoritos JSON
                 </button>
-                <button type="button" className="primary-button" onClick={exportFavoriteBaseEndpoints} disabled={favoriteBaseEndpoints.length === 0}>
-                  Exportar endpoints base favoritos JSON
+                <button type="button" className="primary-button" onClick={exportFavoriteBaseEndpoints} disabled={favoriteBaseEndpoints.length === 0 && favoriteEndpoints.length === 0}>
+                  Exportar endpoints favoritos JSON
                 </button>
                 <button type="button" className="secondary-button" onClick={() => favoriteCommandsImportInputRef.current?.click()}>
                   Importar comandos favoritos JSON
@@ -10323,7 +10602,7 @@ function App() {
               <div className="favorites-management-filter">
                 <div className="favorites-management-filter-row">
                   <label className="field compact-field favorites-management-filter-field">
-                    <span>Buscar en endpoints base y comandos</span>
+                    <span>Buscar en endpoints y comandos</span>
                     <input
                       className="history-search-input"
                       value={favoritesManagementSearch}
@@ -10387,13 +10666,13 @@ function App() {
               </div>
               <article className="preview-panel">
                 <div className="panel-header">
-                  <h2>Endpoints base favoritos</h2>
+                  {renderFavoriteListTitle('base', 'Endpoints base favoritos', openFavoriteLists.base || isFilteringFavorites, isFilteringFavorites)}
                   <span>{filteredFavoriteBaseEndpointsForManagement.length}</span>
                 </div>
                 <div className="favorites-panel-intro">
                   <p className="muted-small">Los endpoints base se comparten entre todos los métodos REST en el constructor.</p>
                 </div>
-                {filteredFavoriteBaseEndpointsForManagement.length === 0 ? (
+                {!openFavoriteLists.base && !isFilteringFavorites ? null : filteredFavoriteBaseEndpointsForManagement.length === 0 ? (
                   <p className="muted">No hay endpoints base favoritos que coincidan para este entorno.</p>
                 ) : (
                   <div className="history-list">
@@ -10488,11 +10767,11 @@ function App() {
 
               <article className="preview-panel">
                 <div className="panel-header">
-                  <h2>Comandos favoritos</h2>
+                  {renderFavoriteListTitle('commands', 'Comandos favoritos', openFavoriteLists.commands || isFilteringFavorites, isFilteringFavorites)}
                   <span>{filteredFavoriteCommandsForManagement.length}</span>
                 </div>
                 <div className="favorites-panel-intro" aria-hidden="true" />
-                {filteredFavoriteCommandsForManagement.length === 0 ? (
+                {!openFavoriteLists.commands && !isFilteringFavorites ? null : filteredFavoriteCommandsForManagement.length === 0 ? (
                   <p className="muted">No hay comandos favoritos que coincidan para este entorno.</p>
                 ) : (
                   <div className="history-list">
@@ -10674,10 +10953,10 @@ function App() {
             <section className={`panel${showFavoriteRequestsSection ? ' split-layout' : ''}`}>
               <article className="preview-panel">
                 <div className="panel-header">
-                  <h2>Endpoints favoritos</h2>
+                  {renderFavoriteListTitle('endpoints', 'Endpoints favoritos', openFavoriteLists.endpoints || isFilteringFavorites, isFilteringFavorites)}
                   <span>{filteredFavoriteEndpoints.length}</span>
                 </div>
-                {filteredFavoriteEndpoints.length === 0 ? (
+                {!openFavoriteLists.endpoints && !isFilteringFavorites ? null : filteredFavoriteEndpoints.length === 0 ? (
                   <p className="muted">No hay endpoints favoritos que coincidan.</p>
                 ) : (
                   <div className="history-list">
@@ -11484,6 +11763,38 @@ function App() {
                   <option value="true">{appLanguage === 'en' ? 'Yes' : 'Si'}</option>
                 </select>
               </label>
+
+              <label className="field checkbox-field compact-checkbox-field settings-dialog-checkbox">
+                <input
+                  type="checkbox"
+                  checked={autoCollapseEndpoints}
+                  onChange={(event) => {
+                    setAutoCollapseEndpoints(event.target.checked);
+                    setEndpointListCollapsedByUser({ GET: null, POST: null });
+                  }}
+                />
+                <span>{t('Plegar automáticamente los endpoints salvo el último')}</span>
+              </label>
+
+              {autoCollapseEndpoints ? (
+                <label className="field settings-dialog-number-field">
+                  <span>{t('Plegar al superar este número de endpoints')}</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={100}
+                    step={1}
+                    value={autoCollapseEndpointsLimit}
+                    onChange={(event) => {
+                      const parsed = Number(event.target.value);
+                      if (Number.isInteger(parsed) && parsed >= 1) {
+                        setAutoCollapseEndpointsLimit(Math.min(parsed, 100));
+                        setEndpointListCollapsedByUser({ GET: null, POST: null });
+                      }
+                    }}
+                  />
+                </label>
+              ) : null}
 
               <div className="action-row confirm-actions">
                 <button type="button" className="primary-button" onClick={() => setShowSettingsDialog(false)}>

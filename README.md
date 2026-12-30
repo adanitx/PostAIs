@@ -1,5 +1,13 @@
 # PostAIs
 
+## Novedades v2.2.1
+
+- Corregida la importación de endpoints favoritos en formato v2.
+- Listas de Favoritos y endpoints del constructor plegables, y mejor posicionamiento de la vista.
+- Flechas para ir arriba o abajo del todo.
+
+Consulta el detalle completo en [release-notes-v2.2.1.md](release-notes-v2.2.1.md).
+
 ## Novedades v2.2.0
 
 - Los endpoints POST favoritos conservan su body RAW por defecto, que se puede editar y restaurar al cargar el endpoint.
